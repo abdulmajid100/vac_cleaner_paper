@@ -1,0 +1,14 @@
+del ppo_textile.zip, ppo_textile_vecnorm.pkl
+python train.py --timesteps 2000000 --save ppo_textile
+python evaluate.py --model ppo_textile
+
+
+____________________________
+
+Remove-Item -Recurse -Force best_ppo_textile, ppo_textile.zip, ppo_textile_vecnorm.pkl, eval_logs -ErrorAction SilentlyContinue
+
+____________
+
+Remove-Item -Recurse -Force best_ppo_textile_peak -ErrorAction SilentlyContinue
+python train.py --timesteps 500000 --save ppo_textile_peak --peak-reward-weight 0.3
+python evaluate.py --model ./best_ppo_textile_peak/best_model --vecnorm ./best_ppo_textile_peak/vecnormalize.pkl --episodes 20

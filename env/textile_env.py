@@ -17,17 +17,21 @@ class TextileEnv(gym.Env):
         max_steps=1440,      # one full cycle per episode
         beta=0.05,           # risk coefficient in reward
         alpha_ema=0.15,      # EMA learning rate for lambda_hat
+        peak_weight=0.0,     # extra penalty on peak exposure risk
         seed=None,
         topology_kwargs=None,
+        topology_fn=None,
     ):
         super().__init__()
         topology_kwargs = topology_kwargs or {}
-        self.G, self.node_list, self.pos = generate_topology(T=T, seed=seed, **topology_kwargs)
+        topology_fn = topology_fn or generate_topology
+        self.G, self.node_list, self.pos = topology_fn(T=T, seed=seed, **topology_kwargs)
         self.N = len(self.node_list)
         self.T = T
         self.max_steps = max_steps
         self.beta = beta
         self.alpha_ema = alpha_ema
+        self.peak_weight = peak_weight
         self.rng = np.random.default_rng(seed)
 
         # Precompute adjacency as list of neighbor indices per node
@@ -37,15 +41,17 @@ class TextileEnv(gym.Env):
         ]
         # Max degree for action space padding (STAY + up to max_deg moves)
         self.max_deg = max(len(nbs) for nbs in self.neighbors)
-        self.action_space = spaces.Discrete(self.max_deg + 1)  # 0 = stay/clean, 1..k = move to neighbor
+        self.action_space: spaces.Discrete = spaces.Discrete(self.max_deg + 1)  # 0 = stay/clean, 1..k = move to neighbor
 
         # lambda_true(i, t): (N, T)
         self.lambda_true = np.stack(
             [self.G.nodes[nid]["lambda_true"] for nid in self.node_list], axis=0
         )
 
-        # Observation: [agent_onehot (N), D (N), E (N), lambda_hat_now (N), t_mod_sin, t_mod_cos]
-        obs_dim = 5 * 5 + 6
+        # Observation: for each action candidate (stay + up to max_deg neighbors),
+        # provide [D, E, lambda_hat_now, lambda_hat_lookahead_30min, valid_flag],
+        # plus 6 global context features.
+        obs_dim = (self.max_deg + 1) * 5 + 6
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
         )
@@ -149,7 +155,9 @@ class TextileEnv(gym.Env):
         )
 
         # --- 4. Reward (risk-based) ---
-        reward = -float(np.mean(1.0 - np.exp(-self.beta * E_new)))
+        mean_risk = float(np.mean(1.0 - np.exp(-self.beta * E_new)))
+        peak_risk = float(1.0 - np.exp(-self.beta * np.max(E_new)))
+        reward = -(mean_risk + self.peak_weight * peak_risk)
 
 
         # --- 5. Advance ---
@@ -162,6 +170,7 @@ class TextileEnv(gym.Env):
         truncated = self.t >= self.max_steps
         info = {
             "mean_risk": float(np.mean(1.0 - np.exp(-self.beta * self.E))),
+            "peak_risk": float(1.0 - np.exp(-self.beta * np.max(self.E))),
             "peak_exposure": float(np.max(self.E)),
             "t_mod": t_mod,
         }
@@ -169,7 +178,7 @@ class TextileEnv(gym.Env):
 
     def action_masks(self):
         """Returns a boolean array of valid actions for MaskablePPO."""
-        mask = np.zeros(self.action_space.n, dtype=bool)
+        mask = np.zeros(self.max_deg + 1, dtype=bool)
         mask[0] = True  # stay/clean is always valid
         n_nbrs = len(self.neighbors[self.agent])
         for k in range(n_nbrs):
